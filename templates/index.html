@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Карта машин</h1>
+{% if points %}
+<div class="card">
+  <svg class="map" viewBox="0 0 600 400" role="img" aria-label="Схема расположения машин">
+    {% for i in range(1, 6) %}
+      <line x1="{{ i*100 }}" y1="0" x2="{{ i*100 }}" y2="400" stroke="#d6e7ec"/>
+      <line x1="0" y1="{{ i*66 }}" x2="600" y2="{{ i*66 }}" stroke="#d6e7ec"/>
+    {% endfor %}
+    <rect x="60" y="40" width="480" height="320" fill="none" stroke="#007e82" stroke-dasharray="6 4"/>
+    <text x="70" y="60" fill="#466273" font-size="12">Зона завершения аренды</text>
+    {% for p in points %}
+      <circle cx="{{ p.x }}" cy="{{ p.y }}" r="9"
+              fill="{{ '#007e82' if p.car.car_class == 'econom' else '#102e42' }}"
+              opacity="{{ 1 if p.car.status == 'available' else 0.35 }}"/>
+      <text x="{{ p.x + 12 }}" y="{{ p.y + 4 }}" font-size="11" fill="#102e42">{{ p.car.name }}</text>
+    {% endfor %}
+  </svg>
+  <p class="muted">Точные координаты расшифровываются на сервере только для авторизованных ролей.
+  В базе данные хранятся в зашифрованном виде (AES-256-GCM).</p>
+</div>
+{% endif %}
+<div class="grid">
+  {% for c in cars %}
+  <div class="card">
+    <h2>{{ c.name }}</h2>
+    <p class="muted">{{ 'Эконом' if c.car_class == 'econom' else 'Комфорт' }} ·
+      {{ c.rate_per_min }} ₽/мин ·
+      <span class="tag {{ c.status }}">{{ {'available':'свободна','busy':'занята','service':'сервис'}[c.status] }}</span></p>
+    {% if user and user.role == 'client' and c.status == 'available' %}
+    <form method="post" action="{{ url_for('ride_start') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="car_id" value="{{ c.id }}">
+      <label>Комментарий к поездке</label>
+      <input name="comment" maxlength="500">
+      <button type="submit">Начать поездку</button>
+    </form>
+    {% endif %}
+    {% if user and user.role == 'staff' and c.status != 'busy' %}
+    <form method="post" action="{{ url_for('car_move', car_id=c.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="row">
+        <div style="flex:1"><label>Широта</label><input name="lat" value="51.73"></div>
+        <div style="flex:1"><label>Долгота</label><input name="lon" value="36.19"></div>
+      </div>
+      <button type="submit">Переместить / сервис</button>
+    </form>
+    {% endif %}
+  </div>
+  {% endfor %}
+</div>
+{% if not user %}
+<div class="grid">
+  <div class="card">
+    <h2>Вход</h2>
+    <form method="post" action="{{ url_for('login') }}">
+      <label>Логин</label><input name="login">
+      <label>Пароль</label><input name="password" type="password">
+      <button type="submit">Войти</button>
+    </form>
+  </div>
+  <div class="card">
+    <h2>Регистрация</h2>
+    <form method="post" action="{{ url_for('register') }}">
+      <label>Логин</label><input name="login">
+      <label>Пароль (от 8 символов)</label><input name="password" type="password">
+      <label>Телефон (хранится зашифрованным)</label><input name="phone">
+      <button type="submit">Зарегистрироваться</button>
+    </form>
+  </div>
+</div>
+{% endif %}
+{% endblock %}

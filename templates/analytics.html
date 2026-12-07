@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}Аналитика поездок{% endblock %}
+{% block body %}
+<h1>Аналитика поездок</h1>
+<p class="muted">Синтетическая выборка · октябрь – ноябрь 2026</p>
+<div class="card">
+<form method="get" class="row">
+  <div style="flex:1"><label>С</label><input type="date" name="d1" value="{{ d1 }}"></div>
+  <div style="flex:1"><label>По</label><input type="date" name="d2" value="{{ d2 }}"></div>
+  <div style="flex:1"><label>Класс</label>
+    <select name="cls"><option value="">Все</option>
+      <option value="econom" {{ 'selected' if cls=='econom' }}>Эконом</option>
+      <option value="comfort" {{ 'selected' if cls=='comfort' }}>Комфорт</option></select></div>
+  <div style="flex:1"><label>Статус</label>
+    <select name="status"><option value="">Все</option>
+      <option value="completed" {{ 'selected' if status=='completed' }}>Завершённые</option>
+      <option value="cancelled" {{ 'selected' if status=='cancelled' }}>Отменённые</option></select></div>
+  <div><button type="submit">Применить</button></div>
+</form>
+</div>
+<div class="card kpi">Поездки {{ totals[0] }} · Минуты {{ totals[1] }} · Расчёт {{ '{:,.2f}'.format(totals[2]).replace(',', ' ') }} ₽</div>
+<div class="card">
+<h2>Поездки по дням</h2>
+{% if rows %}
+{% set mx = rows|map(attribute=1)|max %}
+<svg class="map" viewBox="0 0 940 240" role="img" aria-label="Диаграмма поездок по дням">
+  {% for day, n in rows %}
+  <rect x="{{ loop.index0 * (900 // rows|length) + 20 }}" y="{{ 210 - (n / mx * 180)|round|int }}"
+        width="{{ (900 // rows|length) - 3 }}" height="{{ (n / mx * 180)|round|int }}" fill="#007e82"/>
+  {% endfor %}
+  <text x="20" y="230" font-size="12" fill="#466273">{{ rows[0][0] }}</text>
+  <text x="820" y="230" font-size="12" fill="#466273">{{ rows[-1][0] }}</text>
+  <text x="20" y="20" font-size="12" fill="#466273">макс. {{ mx }}</text>
+</svg>
+{% else %}<p class="muted">В выбранном интервале данных нет.</p>{% endif %}
+</div>
+{% endblock %}

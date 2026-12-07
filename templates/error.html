@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}{{ code }}{% endblock %}
+{% block body %}
+<div class="card" style="text-align:center; padding:60px 20px">
+  <div class="error-code">{{ code }}</div>
+  <p>{{ text }}</p>
+  <p><a class="btn" href="{{ url_for('index') }}">На карту</a></p>
+</div>
+{% endblock %}

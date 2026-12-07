@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}История поездок{% endblock %}
+{% block body %}
+<h1>{{ 'Все поездки' if user.role == 'staff' else 'История поездок' }}</h1>
+<div class="card">
+<table>
+<tr><th>Начало</th><th>Машина</th><th>Минуты</th><th>Стоимость</th><th>Статус</th><th></th></tr>
+{% for r in rides %}
+<tr>
+  <td>{{ r.started_at.strftime('%d.%m.%Y %H:%M') }}</td>
+  <td>{{ r.car.name }}</td>
+  <td>{{ r.minutes if r.minutes is not none else '—' }}</td>
+  <td>{{ r.cost if r.cost is not none else '—' }} ₽</td>
+  <td><span class="tag {{ r.status }}">{{ {'active':'идёт','completed':'завершена','cancelled':'отменена'}[r.status] }}</span></td>
+  <td><a href="{{ url_for('ride_card', ride_id=r.id) }}">Карточка</a></td>
+</tr>
+{% endfor %}
+</table>
+<p>
+{% if page > 1 %}<a class="btn" href="{{ url_for('rides_list', page=page-1) }}">Назад</a>{% endif %}
+{% if rides|length == 50 %}<a class="btn" href="{{ url_for('rides_list', page=page+1) }}">Вперёд</a>{% endif %}
+</p>
+</div>
+{% endblock %}

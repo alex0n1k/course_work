@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Поездка{% endblock %}
+{% block body %}
+<h1>Поездка {{ ride.car.name }}</h1>
+<div class="card">
+<p><span class="tag {{ ride.status }}">{{ {'active':'идёт','completed':'завершена','cancelled':'отменена'}[ride.status] }}</span></p>
+<table>
+<tr><th>Начало</th><td>{{ ride.started_at.strftime('%d.%m.%Y %H:%M') }}</td></tr>
+<tr><th>Завершение</th><td>{{ ride.ended_at.strftime('%d.%m.%Y %H:%M') if ride.ended_at else '—' }}</td></tr>
+<tr><th>Длительность</th><td>{{ ride.minutes if ride.minutes is not none else '—' }} мин</td></tr>
+<tr><th>Тариф</th><td>{{ ride.car.rate_per_min }} ₽/мин</td></tr>
+<tr><th>Стоимость</th><td class="kpi">{{ ride.cost if ride.cost is not none else '—' }} ₽</td></tr>
+<tr><th>Точка старта</th><td>{{ '%.4f, %.4f'|format(start[0], start[1]) }}</td></tr>
+<tr><th>Точка завершения</th><td>{{ ('%.4f, %.4f'|format(end[0], end[1])) if end else '—' }}</td></tr>
+<tr><th>Комментарий</th><td>{{ ride.comment }}</td></tr>
+</table>
+{% if ride.status == 'active' %}
+  {% if user.role == 'client' and ride.user_id == user.id %}
+  <form class="inline" method="post" action="{{ url_for('ride_finish', ride_id=ride.id) }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit">Завершить поездку</button>
+  </form>
+  {% endif %}
+  <form class="inline" method="post" action="{{ url_for('ride_cancel', ride_id=ride.id) }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit">Отменить</button>
+  </form>
+{% endif %}
+<p class="muted">Координаты поездки хранятся в PostgreSQL как шифротекст и проверяются тегом AES-GCM при каждом чтении.</p>
+</div>
+{% endblock %}

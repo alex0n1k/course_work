@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Каршеринг{% endblock %}</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <span class="brand">Каршеринг · Курск</span>
+  <a href="{{ url_for('index') }}">Карта</a>
+  {% if user %}
+    <a href="{{ url_for('rides_list') }}">Поездки</a>
+    {% if user.role in ('staff','admin') %}<a href="{{ url_for('analytics') }}">Аналитика</a>{% endif %}
+    <form class="inline" method="post" action="{{ url_for('logout') }}">
+      <button type="submit">Выйти ({{ user.login }})</button>
+    </form>
+  {% endif %}
+</header>
+<main>{% block body %}{% endblock %}</main>
+</body>
+</html>
