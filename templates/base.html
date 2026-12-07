@@ -13,7 +13,9 @@
   {% if user %}
     <a href="{{ url_for('rides_list') }}">Поездки</a>
     {% if user.role in ('staff','admin') %}<a href="{{ url_for('analytics') }}">Аналитика</a>{% endif %}
+    {% if user.role == 'admin' %}<a href="{{ url_for('audit_view') }}">Аудит</a>{% endif %}
     <form class="inline" method="post" action="{{ url_for('logout') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <button type="submit">Выйти ({{ user.login }})</button>
     </form>
   {% endif %}

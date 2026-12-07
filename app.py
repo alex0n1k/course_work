@@ -1,9 +1,10 @@
-"""Каршеринг — учебная информационная система (Flask + PostgreSQL).
+"""Каршеринг — учебная защищённая информационная система (Flask + PostgreSQL).
 
 Автор: Завдовьев Александр Дмитриевич, группа ИБ-51.
 Тема: Разработка защищенной ИС в сфере «Каршеринг (веб-интерфейс)».
 
-Этап 2: базовый функционал CRUD через ORM, веб-клиент, генератор 5000 записей и аналитика.
+Карта машин, поминутный тариф, история поездок.
+Защита: Argon2id, серверные сессии, CSRF, AES-256-GCM для геоданных в bytea.
 """
 import math
 import os
@@ -13,17 +14,24 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import click
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from dotenv import load_dotenv
-from flask import (Flask, abort, g, jsonify, make_response,
+from flask import (Flask, abort, current_app, g, jsonify, make_response,
                    redirect, render_template, request, url_for)
 from flask_sqlalchemy import SQLAlchemy
+from itsdangerous import BadSignature, URLSafeSerializer
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import BYTEA, UUID as PGUUID
-from werkzeug.security import check_password_hash, generate_password_hash
 
 load_dotenv()
 
 db = SQLAlchemy()
+ph = PasswordHasher()  # Argon2id по умолчанию
+DUMMY_HASH = ph.hash("dummy-password-for-timing")
+
 SESSION_TTL = timedelta(hours=2)
 COOKIE_NAME = "sid"
 COMMENT_LIMIT = 500
@@ -34,11 +42,26 @@ def create_app():
     app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get(
         "DATABASE_URL", "postgresql+psycopg2://carshare:carshare_dev@127.0.0.1:5432/carshare")
     app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET", "dev-secret-change-me")
+    app.config["DATA_KEY"] = bytes.fromhex(os.environ.get(
+        "DATA_KEY", "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4"))
     app.config["DEV_HTTP"] = os.environ.get("DEV_HTTP", "0") == "1"
     app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
     db.init_app(app)
     register_routes(app)
     register_cli(app)
+
+    @app.after_request
+    def security_headers(resp):
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'none'; object-src 'none'; "
+            "frame-ancestors 'none'; base-uri 'self'")
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Referrer-Policy"] = "same-origin"
+        resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        if request.path.startswith("/api/") or g.get("user") is not None:
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
+
     return app
 
 
@@ -69,7 +92,7 @@ class Car(db.Model):
     car_class = db.Column(db.String(16), nullable=False)  # econom | comfort
     rate_per_min = db.Column(db.Numeric(8, 2), nullable=False)
     status = db.Column(db.String(16), nullable=False, default="available")
-    location_enc = db.Column(BYTEA, nullable=False)
+    location_enc = db.Column(BYTEA, nullable=False)  # AES-GCM(lat,lon)
     key_version = db.Column(db.Integer, nullable=False, default=1)
 
 
@@ -101,20 +124,52 @@ class Audit(db.Model):
     detail = db.Column(db.String(200), nullable=False, default="")
 
 
-# ---------------------------------------------------------------- геокоординаты (базовое хранение)
+# ---------------------------------------------------------------- крипто
+def seal(raw: bytes, context: bytes) -> bytes:
+    """AES-256-GCM: nonce(12) || ciphertext || tag(16)."""
+    aes = AESGCM(current_app.config["DATA_KEY"])
+    nonce = secrets.token_bytes(12)
+    return nonce + aes.encrypt(nonce, raw, context)
+
+
+def unseal(blob: bytes, context: bytes) -> bytes:
+    aes = AESGCM(current_app.config["DATA_KEY"])
+    return aes.decrypt(blob[:12], blob[12:], context)
+
+
+def geo_ctx(kind: str, ident) -> bytes:
+    if isinstance(ident, uuid.UUID):
+        return f"{kind}:v1".encode() + ident.bytes
+    return f"{kind}:v1".encode() + str(ident).encode()
+
+
 def pack_geo(lat: float, lon: float, kind: str, ident) -> bytes:
-    return f"{lat:.6f},{lon:.6f}".encode()
+    return seal(f"{lat:.6f},{lon:.6f}".encode(), geo_ctx(kind, ident))
 
 
 def unpack_geo(blob: bytes, kind: str, ident):
-    lat, lon = blob.decode().split(",")
+    lat, lon = unseal(blob, geo_ctx(kind, ident)).decode().split(",")
     return float(lat), float(lon)
 
 
+def audit(action: str, object_id="", detail="", actor=None):
+    actor = actor if actor is not None else g.get("user")
+    db.session.add(Audit(actor_id=actor.id if actor else None,
+                         action=action, object_id=str(object_id), detail=detail[:200]))
+
+
 # ---------------------------------------------------------------- сессии
+def signer():
+    return URLSafeSerializer(current_app.config["SECRET_KEY"], salt="sid")
+
+
 def current_user():
-    sid = request.cookies.get(COOKIE_NAME)
-    if not sid:
+    raw = request.cookies.get(COOKIE_NAME)
+    if not raw:
+        return None
+    try:
+        sid = signer().loads(raw)
+    except BadSignature:
         return None
     sess = db.session.get(LoginSession, sid)
     if sess is None or sess.expires_at < datetime.now(timezone.utc):
@@ -129,7 +184,8 @@ def issue_session(resp, user):
                                 csrf_token=secrets.token_hex(16),
                                 expires_at=datetime.now(timezone.utc) + SESSION_TTL))
     db.session.commit()
-    resp.set_cookie(COOKIE_NAME, sid, max_age=int(SESSION_TTL.total_seconds()))
+    resp.set_cookie(COOKIE_NAME, signer().dumps(sid), max_age=int(SESSION_TTL.total_seconds()),
+                    httponly=True, secure=not current_app.config["DEV_HTTP"], samesite="Lax")
     return resp
 
 
@@ -138,8 +194,30 @@ def require_role(*roles):
     if user is None:
         abort(401)
     if user.role not in roles:
+        audit("access_denied", request.path, f"role={user.role}")
+        db.session.commit()
         abort(403)
     return user
+
+
+def check_csrf():
+    token = request.form.get("csrf_token", "")
+    sess = g.get("sess")
+    if sess is None or not secrets.compare_digest(token, sess.csrf_token):
+        audit("csrf_rejected", request.path)
+        db.session.commit()
+        abort(400)
+
+
+def ride_or_404(ride_id, user):
+    ride = db.session.get(Ride, ride_id)
+    if ride is None:
+        abort(404)
+    if user.role == "client" and ride.user_id != user.id:
+        audit("ride_foreign", ride_id, "owner check failed")
+        db.session.commit()
+        abort(404)
+    return ride
 
 
 # ---------------------------------------------------------------- тариф
@@ -162,23 +240,33 @@ def register_routes(app):
 
     @app.errorhandler(400)
     def e400(_):
-        return render_template("error.html", code=400, text="Некорректный запрос."), 400
+        return render_template("error.html", code=400,
+                               text="Запрос отклонён: отсутствует или неверен CSRF-токен."), 400
 
     @app.errorhandler(401)
     def e401(_):
-        return render_template("error.html", code=401, text="Требуется вход в систему."), 401
+        return render_template("error.html", code=401,
+                               text="Требуется вход в систему."), 401
 
     @app.errorhandler(403)
     def e403(_):
-        return render_template("error.html", code=403, text="Недостаточно прав для этого действия."), 403
+        return render_template("error.html", code=403,
+                               text="Недостаточно прав для этого действия."), 403
 
     @app.errorhandler(404)
     def e404(_):
-        return render_template("error.html", code=404, text="Объект не найден."), 404
+        return render_template("error.html", code=404,
+                               text="Объект не найден или недоступен."), 404
 
     @app.errorhandler(409)
     def e409(_):
-        return render_template("error.html", code=409, text="Машина уже занята другой поездкой."), 409
+        return render_template("error.html", code=409,
+                               text="Машина уже занята другой поездкой."), 409
+
+    @app.errorhandler(503)
+    def e503(_):
+        return render_template("error.html", code=503,
+                               text="Нарушена целостность геоданных. Событие передано администратору."), 503
 
     @app.get("/")
     def index():
@@ -186,7 +274,12 @@ def register_routes(app):
         points = []
         if g.user is not None and g.user.role in ("client", "staff"):
             for c in cars:
-                lat, lon = unpack_geo(c.location_enc, "car", c.id)
+                try:
+                    lat, lon = unpack_geo(c.location_enc, "car", c.id)
+                except InvalidTag:
+                    audit("geo_invalid", f"car:{c.id}", "map read")
+                    db.session.commit()
+                    abort(503)
                 points.append(dict(car=c, x=map_x(lon), y=map_y(lat)))
         return render_template("index.html", cars=cars, points=points)
 
@@ -199,9 +292,12 @@ def register_routes(app):
             abort(400)
         if db.session.scalar(select(User).where(User.login == login)) is not None:
             abort(409)
-        user = User(login=login, pwd_hash=generate_password_hash(password), role="client",
-                    phone_enc=phone.encode() if phone else None)
+        user = User(login=login, pwd_hash=ph.hash(password), role="client")
         db.session.add(user)
+        db.session.flush()
+        if phone:
+            user.phone_enc = seal(phone.encode(), geo_ctx("phone", user.id))
+        audit("register", user.id, "role=client", actor=user)
         db.session.commit()
         return issue_session(make_response(redirect(url_for("index"))), user)
 
@@ -210,12 +306,23 @@ def register_routes(app):
         login = request.form.get("login", "").strip()
         password = request.form.get("password", "")
         user = db.session.scalar(select(User).where(User.login == login))
-        if user is None or not check_password_hash(user.pwd_hash, password):
+        try:
+            ph.verify(user.pwd_hash if user else DUMMY_HASH, password)
+        except VerifyMismatchError:
+            audit("login_fail", login[:64], "bad credentials")
+            db.session.commit()
             abort(401)
+        if user is None:
+            abort(401)
+        if ph.check_needs_rehash(user.pwd_hash):
+            user.pwd_hash = ph.hash(password)
+        audit("login_ok", user.id, actor=user)
+        db.session.commit()
         return issue_session(make_response(redirect(url_for("index"))), user)
 
     @app.post("/logout")
     def logout():
+        check_csrf()
         sess = g.get("sess")
         if sess is not None:
             db.session.delete(sess)
@@ -227,6 +334,7 @@ def register_routes(app):
     @app.post("/rides/start")
     def ride_start():
         user = require_role("client")
+        check_csrf()
         try:
             car_id = int(request.form.get("car_id", ""))
         except ValueError:
@@ -235,8 +343,15 @@ def register_routes(app):
         if car is None:
             abort(404)
         if car.status != "available":
+            audit("car_busy", car.id, "start rejected")
+            db.session.commit()
             abort(409)
-        lat, lon = unpack_geo(car.location_enc, "car", car.id)
+        try:
+            lat, lon = unpack_geo(car.location_enc, "car", car.id)
+        except InvalidTag:
+            audit("geo_invalid", f"car:{car.id}", "ride start")
+            db.session.commit()
+            abort(503)
         comment = request.form.get("comment", "")[:COMMENT_LIMIT]
         rid = uuid.uuid4()
         ride = Ride(id=rid, user_id=user.id, car_id=car.id,
@@ -244,6 +359,7 @@ def register_routes(app):
                     start_geo_enc=pack_geo(lat, lon, "ride-start", rid))
         db.session.add(ride)
         car.status = "busy"
+        audit("ride_start", ride.id, f"car={car.id}")
         db.session.commit()
         return redirect(url_for("ride_card", ride_id=ride.id))
 
@@ -260,38 +376,46 @@ def register_routes(app):
     @app.get("/rides/<uuid:ride_id>")
     def ride_card(ride_id):
         user = require_role("client", "staff")
-        ride = db.session.get(Ride, ride_id)
-        if ride is None:
-            abort(404)
-        start = unpack_geo(ride.start_geo_enc, "ride-start", ride.id)
-        end = unpack_geo(ride.end_geo_enc, "ride-end", ride.id) if ride.end_geo_enc else None
+        ride = ride_or_404(ride_id, user)
+        try:
+            start = unpack_geo(ride.start_geo_enc, "ride-start", ride.id)
+            end = unpack_geo(ride.end_geo_enc, "ride-end", ride.id) if ride.end_geo_enc else None
+        except InvalidTag:
+            audit("geo_invalid", ride.id, "card read")
+            db.session.commit()
+            abort(503)
         return render_template("ride.html", ride=ride, start=start, end=end)
 
     @app.post("/rides/<uuid:ride_id>/finish")
     def ride_finish(ride_id):
         user = require_role("client")
-        ride = db.session.get(Ride, ride_id)
-        if ride is None:
-            abort(404)
+        check_csrf()
+        ride = ride_or_404(ride_id, user)
         if ride.status != "active" or ride.user_id != user.id:
             abort(409)
         car = db.session.scalar(select(Car).where(Car.id == ride.car_id).with_for_update())
         now = datetime.now(timezone.utc)
         minutes, cost = ride_cost(ride.started_at, now, car.rate_per_min)
-        lat, lon = unpack_geo(car.location_enc, "car", car.id)
+        try:
+            lat, lon = unpack_geo(car.location_enc, "car", car.id)
+        except InvalidTag:
+            audit("geo_invalid", f"car:{car.id}", "ride finish")
+            db.session.commit()
+            abort(503)
+        # учебная модель: точка завершения смещается от точки старта детерминированно
         shift = (ride.id.int % 100) / 10000.0
         ride.end_geo_enc = pack_geo(lat + shift, lon - shift, "ride-end", ride.id)
         ride.ended_at, ride.minutes, ride.cost, ride.status = now, minutes, cost, "completed"
         car.status = "available"
+        audit("ride_finish", ride.id, f"minutes={minutes} cost={cost}")
         db.session.commit()
         return redirect(url_for("ride_card", ride_id=ride.id))
 
     @app.post("/rides/<uuid:ride_id>/cancel")
     def ride_cancel(ride_id):
         user = require_role("client", "staff")
-        ride = db.session.get(Ride, ride_id)
-        if ride is None:
-            abort(404)
+        check_csrf()
+        ride = ride_or_404(ride_id, user)
         if ride.status != "active":
             abort(409)
         if user.role == "client" and ride.user_id != user.id:
@@ -300,12 +424,14 @@ def register_routes(app):
         ride.status, ride.ended_at, ride.minutes, ride.cost = \
             "cancelled", datetime.now(timezone.utc), 0, Decimal("0.00")
         car.status = "available"
+        audit("ride_cancel", ride.id)
         db.session.commit()
         return redirect(url_for("ride_card", ride_id=ride.id))
 
     @app.post("/cars/<int:car_id>/move")
     def car_move(car_id):
         require_role("staff")
+        check_csrf()
         car = db.session.scalar(select(Car).where(Car.id == car_id).with_for_update())
         if car is None:
             abort(404)
@@ -320,6 +446,7 @@ def register_routes(app):
         status = request.form.get("status", car.status)
         if status in ("available", "service") and car.status != "busy":
             car.status = status
+        audit("car_move", car.id, f"status={car.status}")
         db.session.commit()
         return redirect(url_for("index"))
 
@@ -331,10 +458,22 @@ def register_routes(app):
         cars = db.session.scalars(select(Car).order_by(Car.id)).all()
         data = []
         for c in cars:
-            lat, lon = unpack_geo(c.location_enc, "car", c.id)
+            try:
+                lat, lon = unpack_geo(c.location_enc, "car", c.id)
+            except InvalidTag:
+                audit("geo_invalid", f"car:{c.id}", "api read")
+                db.session.commit()
+                return jsonify(error="integrity failure"), 503
             data.append(dict(id=c.id, name=c.name, car_class=c.car_class,
                              rate=str(c.rate_per_min), status=c.status, lat=lat, lon=lon))
         return jsonify(cars=data)
+
+    @app.get("/audit")
+    def audit_view():
+        require_role("admin")
+        rows = db.session.scalars(select(Audit).order_by(Audit.ts.desc(), Audit.id.desc())
+                                  .limit(200)).all()
+        return render_template("audit.html", rows=rows)
 
     @app.get("/analytics")
     def analytics():
@@ -395,9 +534,9 @@ def register_cli(app):
                      ("Geely Tugella", "comfort", "14.00", 51.722, 36.176)]
             for name, cls, rate, lat, lon in fleet:
                 car = Car(name=name, car_class=cls, rate_per_min=Decimal(rate),
-                          location_enc=b"init")
+                          location_enc=seal(b"init", b"car:init"))
                 db.session.add(car)
-                db.session.flush()
+                db.session.flush()  # получаем id для AAD, транзакция ещё не завершена
                 car.location_enc = pack_geo(lat, lon, "car", car.id)
         db.session.commit()
         click.echo("init-db: таблицы, представление ride_daily и парк созданы")
@@ -407,7 +546,7 @@ def register_cli(app):
     @click.argument("role", type=click.Choice(["client", "staff", "admin"]))
     @click.option("--password", prompt=True, hide_input=True, confirmation_prompt=True)
     def create_user(login, role, password):
-        user = User(login=login, pwd_hash=generate_password_hash(password), role=role)
+        user = User(login=login, pwd_hash=ph.hash(password), role=role)
         db.session.add(user)
         db.session.commit()
         click.echo(f"create-user: {login} ({role})")
@@ -415,13 +554,7 @@ def register_cli(app):
     @app.cli.command("seed")
     def seed_cmd():
         from seed import seed_rides
-
-        class _CompatPh:
-            @staticmethod
-            def hash(pwd):
-                return generate_password_hash(pwd)
-
-        n = seed_rides(db, User, Car, Ride, _CompatPh(), pack_geo)
+        n = seed_rides(db, User, Car, Ride, ph, pack_geo)
         click.echo(f"seed: добавлено {n} поездок")
 
     @app.cli.command("export-analytics")

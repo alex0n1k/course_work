@@ -1,0 +1,24 @@
+PASS S01 PostgreSQL contains 5000 seeded rides
+PASS S02 guest gets 401
+PASS S03 register client
+PASS S04 injection payload rejected
+PASS S05 login and cookie attributes
+PASS S06 CSRF absent returns 400
+PASS S07 valid ride started
+PASS S08 22m50s rounds up to 23 min, cost 207.00
+PASS S09 Argon2id and encrypted phone
+PASS S10 XSS payload escaped
+PASS S11 URL substitution returns 404
+PASS S12 client cannot read audit
+PASS S13 staff lists rides, client cannot move car
+PASS S14 staff move re-encrypts location and is audited
+PASS S15 second client cannot start busy car
+PASS S16 owner finish completes ride with end geo
+PASS S17 geo ciphertext stored as bytea without plaintext
+PASS S18 modified tag returns 503
+PASS S19 denial and tampering audited
+PASS S20 logout invalidates access
+PASS S21 API requires session, no-store, HSTS and CSP present
+PASS S22 analytics consistency and admin audit access
+
+22 checks passed
